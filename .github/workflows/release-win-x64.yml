@@ -1,0 +1,134 @@
+name: Release Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: |
+          VERSION: yyyy.mm.dd[.rev] or rev
+          (default: auto-generated)
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: Pre-release
+        default: false
+        type: boolean
+
+permissions:
+  contents: write  # Needed by gh to publish release to GitHub
+
+env:
+  GH_TELEMETRY: "false"
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+          architecture: 'x64'
+          check-latest: true
+
+      - name: Install Requirements
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv /yt-dlp-build-venv
+          /yt-dlp-build-venv/Scripts/Activate.ps1
+          python -m pip install -U --require-hashes -r "bundle/requirements/pip.txt"
+          python -m pip install -U --require-hashes -r "bundle/requirements/win-x64-pyinstaller.txt"
+          python -m pip install -U --require-hashes -r "bundle/requirements/curl-cffi.txt"
+
+      - name: Prepare
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python devscripts/update-version.py -c "stable" -r "${{ github.repository }}" "${Env:VERSION}"
+          python devscripts/make_lazy_extractors.py
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          /yt-dlp-build-venv/Scripts/Activate.ps1
+          python -m bundle.pyinstaller
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: build-bin-yt-dlp_exe
+          path: dist/yt-dlp.exe
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub release
+    needs: [build]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # Needed to make tag on the correct commit
+          persist-credentials: true  # Needed to git-push the release tag
+
+      - name: Determine version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            version="${INPUT_VERSION}"
+          else
+            version="$(git log -1 --format='%cd' --date='format:%Y.%m.%d.%H%M%S')"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: artifact
+          pattern: build-bin-yt-dlp_exe
+          merge-multiple: true
+
+      - name: Make SHA2-SUMS file
+        run: |
+          cd ./artifact/
+          sha256sum -- yt-dlp.exe | tee ../SHA2-256SUMS
+
+      - name: Push tag
+        env:
+          TAG: my_${{ steps.version.outputs.version }}
+        run: |
+          git tag "${TAG}" "${{ github.sha }}"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: my_${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease && '1' || '0' }}
+        run: |
+          gh_options=(
+            --verify-tag
+            --title "yt-dlp (win-x64 portable) ${VERSION}"
+            --notes "Private build. Windows x64 portable executable only.
+          Source commit: https://github.com/${{ github.repository }}/commit/${{ github.sha }}"
+          )
+          if ((PRERELEASE)); then
+            gh_options+=(--prerelease)
+          fi
+          gh release create "${gh_options[@]}" "${TAG}" artifact/*
