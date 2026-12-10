@@ -749,7 +749,38 @@ class BiliBiliIE(BilibiliBaseIE):
             new_url = traverse_obj(detail, ('data', 'View', 'redirect_url', {url_or_none}))
             if new_url and BiliBiliBangumiIE.suitable(new_url):
                 return self.url_result(new_url, BiliBiliBangumiIE)
-            raise ExtractorError('Unable to extract initial state')
+
+            # Sources:
+            #   - Bilibili server-side rendering degradation: the `/video/BV*` response carries
+            #     the header `ssr-degrade: 1`, and `window.__INITIAL_STATE__` appears only inside
+            #     the inline scripts that test it, never as an assignment. The state object is
+            #     therefore absent from the HTML and the page builds itself client-side.
+            #   - Bilibili web API `https://api.bilibili.com/x/web-interface/view`
+            #     (`data` = aid, bvid, title, pic, desc, pubdate, duration, owner, stat, pages[]).
+            #   - Bilibili web API `https://api.bilibili.com/x/web-interface/wbi/view/detail`
+            #     (`data.View` duplicates the `view` payload; reused here to avoid a second call).
+            #   - Bilibili web API `https://api.bilibili.com/x/tag/archive/tags?bvid=`
+            #     (`data[]` = {tag_id, tag_name, ...}).
+            # Fallback: synthesise the `initial_state` shape the rest of this method expects from
+            # the metadata API instead of failing on the missing inline state.
+            view = traverse_obj(detail, ('data', 'View', {dict}))
+            if not traverse_obj(view, 'bvid'):
+                view = traverse_obj(self._download_json(
+                    'https://api.bilibili.com/x/web-interface/view', video_id,
+                    note='Downloading video metadata', errnote='Failed to download video metadata',
+                    query=query, headers=headers), ('data', {dict}))
+            if not traverse_obj(view, 'bvid'):
+                raise ExtractorError('Unable to extract initial state')
+            initial_state = {
+                'videoData': view,
+                'upData': traverse_obj(view, ('owner', {dict})),
+                'tags': traverse_obj(
+                    self._download_json(
+                        'https://api.bilibili.com/x/tag/archive/tags', video_id,
+                        note='Downloading tags', fatal=False, headers=headers,
+                        query={'bvid': view['bvid']}),
+                    ('data', ..., {dict})),
+            }
 
         if traverse_obj(initial_state, ('error', 'trueCode')) == -403:
             self.raise_login_required()
